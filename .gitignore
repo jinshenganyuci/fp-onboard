@@ -1,0 +1,8 @@
+node_modules/
+browser/
+data/
+logs/
+.env
+*.bak
+public.bak/
+.DS_Store

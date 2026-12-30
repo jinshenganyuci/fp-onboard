@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.env.example
+node_modules
+browser
+data
+logs
+test
+deploy
+README.md
+docker-compose.yml
+*.bak
+public.bak
+.DS_Store
+._*
+**/._*

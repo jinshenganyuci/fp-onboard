@@ -1,0 +1,28 @@
+[Unit]
+Description=Fingerprint Chromium onboarding worker (single-job OAuth callback capture)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/fp-onboard
+EnvironmentFile=-/opt/fp-onboard/.env
+Environment=NODE_ENV=production
+Environment=ONBOARD_HOST=0.0.0.0
+Environment=ONBOARD_PORT=18080
+Environment=FP_BROWSER=/opt/fp-onboard/browser/ungoogled-chromium-158.0.8127.107-1-x86_64_linux/chrome
+Environment=OAUTH_REDIRECT_URI=http://localhost:1455/auth/callback
+Environment=CODEX_DESKTOP_VERSION=26.803.81509
+Environment=JOB_TIMEOUT_MS=420000
+Environment=PROFILE_RETENTION=burn
+ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1600x900x24 -ac -nolisten tcp" /usr/local/bin/node /opt/fp-onboard/server.js
+Restart=always
+RestartSec=2
+KillMode=control-group
+TimeoutStopSec=20
+LimitNOFILE=65536
+StandardOutput=append:/opt/fp-onboard/logs/service.log
+StandardError=append:/opt/fp-onboard/logs/service.log
+
+[Install]
+WantedBy=multi-user.target

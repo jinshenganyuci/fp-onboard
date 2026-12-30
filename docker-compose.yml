@@ -1,0 +1,12 @@
+services:
+  fp-onboard:
+    image: jinshenganyuci/fp-onboard:latest
+    container_name: fp-onboard
+    restart: unless-stopped
+    ports:
+      - "18080:18080"
+    volumes:
+      - ./data:/app/data
+    shm_size: "1gb"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

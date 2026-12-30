@@ -1,0 +1,17 @@
+{
+  "name": "fp-onboard",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Single-job Fingerprint Chromium onboarding worker for OpenAI Codex OAuth callback capture",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.js",
+    "test:socks": "node test/socks-bridge-e2e.js",
+    "test:mock": "INACTIVITY_TIMEOUT_MS=15000 xvfb-run -a -s \"-screen 0 1600x900x24 -ac -nolisten tcp\" node test/mock-oauth-e2e.js",
+    "test:all": "npm test && npm run test:socks && npm run test:mock"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.1"
+  }
+}
