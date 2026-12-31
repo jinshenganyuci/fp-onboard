@@ -13,6 +13,13 @@ const {
   runOnboarding,
 } = require("./lib/onboard");
 const {
+  RotateError,
+  runRotation,
+} = require("./lib/mfa-rotator");
+const { buildExportLine } = require("./lib/account-format");
+const { parseImapUrl } = require("./lib/imap");
+const { isHttpUrl, sleep } = require("./lib/util");
+const {
   publicProxy,
   parseProxyUrl,
 } = require("./lib/proxy");
@@ -59,9 +66,35 @@ const authManager = createAuthManager();
 
 const jobs = new Map();
 const jobQueue = [];
+const activeEntries = new Map(); // jobId -> entry
+const reservedCprProxyIds = new Map(); // proxyId -> jobId
+let cprProxyLockChain = Promise.resolve();
 let profiles = loadProfiles();
-let activeJobId = null;
-let activeEntry = null;
+
+function withCprProxyLock(task) {
+  const next = cprProxyLockChain.then(task, task);
+  cprProxyLockChain = next.catch(() => {});
+  return next;
+}
+
+function getActiveJobIds() {
+  return [...activeEntries.keys()];
+}
+
+function getPrimaryActiveJobId() {
+  for (const [id, entry] of activeEntries.entries()) {
+    if (entry.job.status === "waiting_input") return id;
+  }
+  return activeEntries.keys().next().value || null;
+}
+
+function releaseReservedCprProxy(entry) {
+  if (!entry?.reservedCprProxyId) return;
+  if (reservedCprProxyIds.get(entry.reservedCprProxyId) === entry.job.id) {
+    reservedCprProxyIds.delete(entry.reservedCprProxyId);
+  }
+  entry.reservedCprProxyId = null;
+}
 
 function httpError(status, code, message, details) {
   const error = new Error(message);
@@ -75,10 +108,42 @@ function nowIso() {
   return new Date().toISOString();
 }
 
-function atomicWriteJson(filePath, value) {
+function atomicWriteJson(filePath, value, mode = 0o600) {
   const tempPath = `${filePath}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(value, null, 2));
+  fs.writeFileSync(tempPath, JSON.stringify(value, null, 2), { mode });
   fs.renameSync(tempPath, filePath);
+  try {
+    fs.chmodSync(filePath, mode);
+  } catch {}
+}
+
+function parseMailField(rawValue, email) {
+  const raw = String(rawValue || "").trim();
+  if (!raw || ["-", "none", "null", "no", "无"].includes(raw.toLowerCase())) {
+    return { mailType: null, mailUrl: null, mailImapUrl: null, mailPassword: null, mailRaw: null };
+  }
+  if (raw.length > 2048) {
+    throw httpError(400, "INVALID_MAIL_FIELD", "邮箱取码地址/密码长度不能超过 2048");
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    if (isHttpUrl(raw)) {
+      return { mailType: "http", mailUrl: raw, mailImapUrl: null, mailPassword: null, mailRaw: raw };
+    }
+    if (/^imaps?:\/\//i.test(raw)) {
+      try {
+        parseImapUrl(raw, email);
+      } catch (error) {
+        throw httpError(400, "INVALID_MAIL_FIELD", `IMAP 地址无效：${error.message}`);
+      }
+      return { mailType: "imap", mailUrl: null, mailImapUrl: raw, mailPassword: null, mailRaw: raw };
+    }
+    throw httpError(
+      400,
+      "INVALID_MAIL_FIELD",
+      "邮箱取码 URL 仅支持 http://、https://、imap:// 或 imaps://（也可直接填写邮箱 IMAP 密码）",
+    );
+  }
+  return { mailType: "imap", mailUrl: null, mailImapUrl: null, mailPassword: raw, mailRaw: raw };
 }
 
 function buildCprClient(override = {}) {
@@ -230,17 +295,26 @@ async function resolveCprProxyForJob(parsed) {
     };
   }
 
-  // Auto-select unused (accountCount === 0) enabled CPR proxy
+  // Auto-select unused (accountCount === 0) enabled CPR proxy that isn't already reserved by another concurrent job
   if (enabledList.length === 0) {
     throw httpError(400, "CPR_NO_ENABLED_PROXIES", "CPR 中暂无已启用的代理，请先在 CPR 添加代理或切换到「手动输入」");
   }
-  const unusedList = enabledList.filter((item) => item.accountCount === 0);
-  if (unusedList.length === 0) {
+  const allZeroCount = enabledList.filter((item) => item.accountCount === 0);
+  if (allZeroCount.length === 0) {
     throw httpError(
       409,
       "CPR_ALL_PROXIES_USED",
       `CPR 中全部 ${enabledList.length} 条已启用代理均已绑定账号，请在下拉列表中手动指定一条代理后再开始`,
       { enabledCount: enabledList.length },
+    );
+  }
+  const unusedList = allZeroCount.filter((item) => !reservedCprProxyIds.has(item.id));
+  if (unusedList.length === 0) {
+    throw httpError(
+      409,
+      "CPR_ALL_PROXIES_RESERVED",
+      `CPR 中全部 ${allZeroCount.length} 条空闲代理正被当前并发任务占用，请等待完成后重试或手动指定代理`,
+      { enabledCount: enabledList.length, reservedCount: allZeroCount.length },
     );
   }
   // Prefer an unused proxy that is immediately usable (no auth or credentials saved)
@@ -464,7 +538,11 @@ function validateAndParseInput(input) {
 
   const rawTotpSecret =
     input.totpSecret ?? input.twoFactorSecret ?? input.totp_secret ?? "";
-  const otpAuth = extractOtpAuthUri(rawTotpSecret);
+  const trimmedTotpRaw = String(rawTotpSecret || "").trim();
+  const isPlaceholderTotp = ["-", "none", "null", "no", "无", "未开启"].includes(
+    trimmedTotpRaw.toLowerCase(),
+  );
+  const otpAuth = isPlaceholderTotp ? { secret: "", digits: null, period: null } : extractOtpAuthUri(trimmedTotpRaw);
   let totpSecret = null;
   if (otpAuth.secret) {
     try {
@@ -473,6 +551,18 @@ function validateAndParseInput(input) {
       throw httpError(400, "INVALID_TOTP_SECRET", error.message);
     }
   }
+  const firstLogin = Boolean(input.firstLogin);
+  if (firstLogin && !password) {
+    throw httpError(
+      400,
+      "FIRST_LOGIN_PASSWORD_REQUIRED",
+      "勾选「新号首登」时必须填写账号密码（改 2FA 与导出完整新账密均需要密码）",
+    );
+  }
+  const mailParsed = parseMailField(
+    input.mailField ?? input.mailUrl ?? input.mailImapUrl ?? input.mailPassword ?? "",
+    email,
+  );
   const rawTwoFactorCode =
     input.twoFactorCode ?? input.totpCode ?? input.totp_code ?? "";
   const twoFactorCode = String(rawTwoFactorCode || "").replace(/\s+/g, "");
@@ -591,6 +681,12 @@ function validateAndParseInput(input) {
     importToCpr,
     cprProxyId,
     cprApiUrlOverride,
+    firstLogin,
+    mailType: mailParsed.mailType,
+    mailUrl: mailParsed.mailUrl,
+    mailImapUrl: mailParsed.mailImapUrl,
+    mailPassword: mailParsed.mailPassword,
+    mailRaw: mailParsed.mailRaw,
   };
 }
 
@@ -667,12 +763,96 @@ function jobSummary(job) {
     profileId: job.profile?.id,
     profileBurned: Boolean(job.profile?.burned),
     seed: job.fingerprint?.seed,
+    pendingInputKind: job.pendingInput?.kind || null,
+    firstLoginEnabled: Boolean(job.firstLogin?.enabled),
+    firstLoginStatus: job.firstLogin?.status || null,
+    hasNewExport: Boolean(job.firstLogin?.newTotpSecret && job.firstLogin?.exportLine3),
+  };
+}
+
+function getFirstLoginExportableJobs({ includePartial = false, deduplicateByEmail = true } = {}) {
+  let list = [...jobs.values()]
+    .map((entry) => entry.job)
+    .filter((job) => {
+      const fl = job.firstLogin;
+      if (!fl || !fl.enabled || !fl.newTotpSecret) return false;
+      if (job.status === "succeeded" && fl.newTotpEnabled) return true;
+      if (includePartial && fl.newTotpSecret) return true;
+      return false;
+    })
+    .sort((a, b) =>
+      String(a.finishedAt || a.firstLogin?.rotatedAt || a.createdAt || "").localeCompare(
+        String(b.finishedAt || b.firstLogin?.rotatedAt || b.createdAt || ""),
+      ),
+    );
+  if (deduplicateByEmail) {
+    const latestByEmail = new Map();
+    for (const job of list) {
+      latestByEmail.set(String(job.email || "").toLowerCase(), job);
+    }
+    list = [...latestByEmail.values()].sort((a, b) =>
+      String(a.finishedAt || a.firstLogin?.rotatedAt || a.createdAt || "").localeCompare(
+        String(b.finishedAt || b.firstLogin?.rotatedAt || b.createdAt || ""),
+      ),
+    );
+  }
+  return list;
+}
+
+function formatFirstLoginExportLine(job, { includeFourth = true } = {}) {
+  const fl = job.firstLogin;
+  if (!fl) return "";
+  if (includeFourth && fl.exportLine4) return fl.exportLine4;
+  return fl.exportLine3 || fl.exportLine || "";
+}
+
+function buildFirstLoginExportPayload(options = {}) {
+  const includeFourth = options.includeFourth !== false;
+  const includePartial = Boolean(options.includePartial);
+  const deduplicateByEmail = options.deduplicateByEmail !== false;
+  const list = getFirstLoginExportableJobs({ includePartial, deduplicateByEmail });
+  const lines = list
+    .map((job) => formatFirstLoginExportLine(job, { includeFourth }))
+    .filter(Boolean);
+  const accounts = list.map((job) => {
+    const fl = job.firstLogin || {};
+    return {
+      jobId: job.id,
+      email: job.email,
+      password: fl.password || "",
+      newTotpSecret: fl.newTotpSecret || "",
+      mailType: fl.mailType || null,
+      mailRaw: fl.mailRaw || null,
+      exportLine: formatFirstLoginExportLine(job, { includeFourth }),
+      exportLine3: fl.exportLine3 || "",
+      exportLine4: fl.exportLine4 || null,
+      recoveryCodes: Array.isArray(fl.recoveryCodes) ? fl.recoveryCodes : [],
+      oldTotpDisabled: Boolean(fl.oldTotpDisabled),
+      newTotpEnabled: Boolean(fl.newTotpEnabled),
+      linkedAppsDisconnected: Boolean(fl.linkedAppsDisconnected),
+      loggedOutAll: Boolean(fl.loggedOutAll),
+      cprStatus: job.cpr?.status || null,
+      cprAccountId: job.cpr?.accountId || null,
+      cprProxyName: job.cpr?.proxyName || null,
+      cprProxyId: job.cpr?.proxyId || null,
+      jobStatus: job.status,
+      rotatedAt: fl.rotatedAt || fl.newTotpCapturedAt || null,
+      finishedAt: job.finishedAt || null,
+    };
+  });
+  return {
+    generatedAt: nowIso(),
+    count: lines.length,
+    text: lines.length ? `${lines.join("\n")}\n` : "",
+    accounts,
   };
 }
 
 async function executeEntry(entry) {
   const { job } = entry;
   if (entry.cancelRequested) {
+    releaseReservedCprProxy(entry);
+    activeEntries.delete(job.id);
     job.status = "cancelled";
     job.finishedAt = nowIso();
     job.updatedAt = job.finishedAt;
@@ -683,19 +863,23 @@ async function executeEntry(entry) {
       entry.secrets.twoFactorCode = null;
       entry.secrets.emailOtp = null;
       entry.secrets.relayUri = null;
+      entry.secrets.mailUrl = null;
+      entry.secrets.mailImapUrl = null;
+      entry.secrets.mailPassword = null;
+      entry.secrets.mailRaw = null;
       entry.secrets = null;
     }
     persistJob(job);
+    setImmediate(drainQueue);
     return;
   }
 
   const eff = settingsStore.getEffective();
-  activeJobId = job.id;
-  activeEntry = entry;
+  activeEntries.set(job.id, entry);
   job.status = "running";
   job.startedAt = nowIso();
   job.updatedAt = job.startedAt;
-  addJobLog(job, "任务已开始执行");
+  addJobLog(job, `任务已开始执行（当前并发 ${activeEntries.size}/${eff.maxConcurrency}）`);
 
   const activeCprClient = job.cpr?.enabled
     ? buildCprClient({ cprApiUrl: entry.secrets.cprApiUrlOverride })
@@ -761,25 +945,28 @@ async function executeEntry(entry) {
       );
       const requestedAt = nowIso();
       const expiresAt = new Date(Date.now() + timeoutMs).toISOString();
-      const allowedKinds = ["totp", "email_otp", "phone_number", "sms_otp"];
+      const allowedKinds = ["totp", "email_otp", "phone_number", "sms_otp", "workspace"];
       const kind = allowedKinds.includes(request?.kind) ? request.kind : "totp";
       const defaultTitles = {
         totp: "请输入 2FA 验证码",
         email_otp: "请输入邮箱验证码",
         phone_number: "请输入要绑定的手机号",
         sms_otp: "请输入手机短信验证码",
+        workspace: "请选择要授权的工作区",
       };
       const waitLogMap = {
         totp: "等待人工输入 2FA 验证码…",
         email_otp: "等待人工输入邮箱验证码…",
         phone_number: "等待人工输入绑定手机号…",
         sms_otp: "等待人工输入手机短信验证码…",
+        workspace: "检测到多个工作区，等待人工选择要导入 CPR 的工作区…",
       };
       const timeoutErrorMap = {
         totp: ["TOTP_INPUT_TIMEOUT", "等待人工输入 2FA 验证码超时"],
         email_otp: ["EMAIL_OTP_TIMEOUT", "等待人工输入邮箱验证码超时"],
         phone_number: ["PHONE_INPUT_TIMEOUT", "等待人工输入手机号超时"],
         sms_otp: ["SMS_OTP_TIMEOUT", "等待人工输入手机短信验证码超时"],
+        workspace: ["WORKSPACE_SELECT_TIMEOUT", "等待人工选择工作区超时"],
       };
       job.status = "waiting_input";
       job.pendingInput = {
@@ -787,6 +974,7 @@ async function executeEntry(entry) {
         title: request?.title || defaultTitles[kind],
         prompt: request?.prompt || "",
         error: request?.error || null,
+        options: Array.isArray(request?.options) ? request.options : undefined,
         requestedAt,
         expiresAt,
       };
@@ -822,6 +1010,9 @@ async function executeEntry(entry) {
               const tail = phoneStr.slice(-4) || "****";
               const ch = value?.channel === "whatsapp" ? "WhatsApp" : "SMS";
               receivedLog = `已收到人工提交的手机号（尾号 ****${tail}，渠道：${ch}），正在发送验证码`;
+            } else if (kind === "workspace") {
+              const wsLabel = typeof value === "string" ? value : String(value?.label || value?.choice || "所选工作区");
+              receivedLog = `已手动选择工作区「${wsLabel}」，继续授权导入 CPR`;
             }
             addJobLog(job, receivedLog, "info");
             resolve(value);
@@ -843,15 +1034,22 @@ async function executeEntry(entry) {
   };
 
   try {
-    // Deferred CPR proxy resolution at execution start so queued jobs pick
-    // fresh unused proxies sequentially without colliding with earlier jobs.
+    // Deferred CPR proxy resolution at execution start under a mutex so
+    // concurrent jobs pick distinct unused proxies without ever colliding.
     if (entry.secrets.needsDeferredCprProxy) {
-      const resolved = await resolveCprProxyForJob({
-        importToCpr: Boolean(job.cpr?.enabled),
-        proxyMode: entry.secrets.proxyMode || "auto",
-        proxy: entry.secrets.proxy,
-        cprProxyId: entry.secrets.cprProxyId,
-        cprApiUrlOverride: entry.secrets.cprApiUrlOverride,
+      const resolved = await withCprProxyLock(async () => {
+        const picked = await resolveCprProxyForJob({
+          importToCpr: Boolean(job.cpr?.enabled),
+          proxyMode: entry.secrets.proxyMode || "auto",
+          proxy: entry.secrets.proxy,
+          cprProxyId: entry.secrets.cprProxyId,
+          cprApiUrlOverride: entry.secrets.cprApiUrlOverride,
+        });
+        if (picked.cprProxyAutoPicked && picked.cprProxyId) {
+          reservedCprProxyIds.set(picked.cprProxyId, job.id);
+          entry.reservedCprProxyId = picked.cprProxyId;
+        }
+        return picked;
       });
       entry.secrets.proxy = resolved.proxy;
       entry.secrets.cprProxyId = resolved.cprProxyId;
@@ -874,7 +1072,7 @@ async function executeEntry(entry) {
       }
       job.cpr.status = "starting";
       job.updatedAt = nowIso();
-      addJobLog(job, `准备 CPR 受管出站隧道与 OAuth 流程（目标：${activeCprClient.apiUrl}）`);
+      addJobLog(job, `准备 CPR 受管出站隧道（目标：${activeCprClient.apiUrl}）`);
       try {
         let managedProxy;
         if (entry.secrets.selectedCprProxy) {
@@ -905,7 +1103,7 @@ async function executeEntry(entry) {
                 : "（新建）";
         addJobLog(
           job,
-          `CPR 出站隧道已就绪：${managedProxy.name || "(未命名)"} / ${managedProxy.id}${sourceTag}`,
+          `CPR 出站隧道已锁定：${managedProxy.name || "(未命名)"} / ${managedProxy.id}${sourceTag}`,
         );
         if (entry.secrets.proxy?.hasAuth) {
           settingsStore.saveProxyCredential({
@@ -915,15 +1113,150 @@ async function executeEntry(entry) {
             password: entry.secrets.proxy.password,
           });
         }
+      } catch (error) {
+        throw new OnboardError("CPR_START_FAILED", `CPR 代理隧道准备失败: ${error.message}`);
+      }
+      job.updatedAt = nowIso();
+      persistJob(job);
+    }
+
+    // 阶段 1（勾选「新号首登」）：使用同一个已锁定代理登录 → 换绑新 2FA → 断连应用 → 退出所有设备
+    if (job.firstLogin?.enabled) {
+      job.firstLogin.status = "rotating";
+      job.updatedAt = nowIso();
+      persistJob(job);
+      addJobLog(job, "═══ 阶段 1/2：新号首登 · 使用当前已选代理换绑 2FA 并退出所有设备 ═══");
+      const rotationSecrets = {
+        email: entry.secrets.email,
+        password: entry.secrets.password,
+        oldTotpSecret: entry.secrets.totpSecret,
+        oldTotpDigits: entry.secrets.totpDigits || 6,
+        oldTotpPeriod: entry.secrets.totpPeriod || 30,
+        oldTotpAlgorithm: "sha1",
+        mailType: entry.secrets.mailType || null,
+        mailUrl: entry.secrets.mailUrl || null,
+        mailImapUrl: entry.secrets.mailImapUrl || null,
+        mailPassword: entry.secrets.mailPassword || null,
+        mailRaw: entry.secrets.mailRaw || null,
+        proxy: entry.secrets.proxy,
+        relayUri: entry.secrets.relayUri || null,
+        timezone: entry.secrets.timezone || null,
+        locale: entry.secrets.locale || eff.defaultLocale || "en-US",
+        dataDir: DATA_DIR,
+        browserPath: BROWSER_PATH,
+        env: {
+          ...process.env,
+          MFA_LOGIN_URL:
+            process.env.MFA_LOGIN_URL || "https://chatgpt.com/auth/login?next=%2Fsecurity-settings",
+        },
+        profileSubId: `${job.profile.id}-mfa`,
+        alwaysBurnProfile: true,
+        stepPrefix: "mfa_",
+        jobTimeoutMs: Math.max(420000, eff.jobTimeoutSec * 1000),
+        settings: {
+          defaultLocale: eff.defaultLocale || "en-US",
+          profileRetention: "burn",
+          jobTimeoutSec: Math.max(420, eff.jobTimeoutSec),
+          slowProxyMode: Boolean(eff.slowProxyMode),
+          imapDomainMap: eff.imapDomainMap || "",
+          headless: false,
+        },
+      };
+      const rotationHooks = {
+        ...hooks,
+        onCheckpoint(patch) {
+          if (!patch || typeof patch !== "object") return;
+          Object.assign(job.firstLogin, patch);
+          if (patch.newTotpSecret) {
+            const fourth = entry.secrets.mailRaw || null;
+            const line3 = buildExportLine(job.email, entry.secrets.password, patch.newTotpSecret, null);
+            const line4 = fourth
+              ? buildExportLine(job.email, entry.secrets.password, patch.newTotpSecret, fourth)
+              : null;
+            job.firstLogin.password = entry.secrets.password;
+            job.firstLogin.mailType = entry.secrets.mailType || null;
+            job.firstLogin.mailRaw = fourth;
+            job.firstLogin.exportLine3 = line3;
+            job.firstLogin.exportLine4 = line4;
+            job.firstLogin.exportLine = line4 || line3;
+          }
+          job.updatedAt = nowIso();
+          persistJob(job);
+        },
+      };
+      let rotResult;
+      try {
+        rotResult = await runRotation(job, rotationSecrets, rotationHooks);
+      } catch (error) {
+        job.firstLogin.status = "failed";
+        job.firstLogin.error = {
+          code: error.code || "FIRST_LOGIN_ROTATE_FAILED",
+          message: String(error.message || error),
+        };
+        job.updatedAt = nowIso();
+        persistJob(job);
+        throw error;
+      }
+
+      const fourth = entry.secrets.mailRaw || null;
+      const line3 = rotResult.exportLine3 || buildExportLine(job.email, entry.secrets.password, rotResult.newTotp.secret, null);
+      const line4 = fourth
+        ? (rotResult.exportLine4 || buildExportLine(job.email, entry.secrets.password, rotResult.newTotp.secret, fourth))
+        : null;
+      job.firstLogin = {
+        ...job.firstLogin,
+        status: "rotated",
+        password: entry.secrets.password,
+        mailType: entry.secrets.mailType || null,
+        mailRaw: fourth,
+        newTotpSecret: rotResult.newTotp.secret,
+        newTotpDigits: rotResult.newTotp.digits || 6,
+        newTotpPeriod: rotResult.newTotp.period || 30,
+        newTotpAlgorithm: rotResult.newTotp.algorithm || "sha1",
+        newTotpEnabled: true,
+        recoveryCodes: Array.isArray(rotResult.recoveryCodes) ? rotResult.recoveryCodes : [],
+        linkedAppsDisconnected: true,
+        linkedAppsDisconnectedCount: Number(rotResult.linkedAppsDisconnected || 0),
+        loggedOutAll: true,
+        loggedOutAllAt: rotResult.logoutConfirmedAt || nowIso(),
+        rotatedAt: rotResult.completedAt || nowIso(),
+        exportLine3: line3,
+        exportLine4: line4,
+        exportLine: line4 || line3,
+        error: null,
+      };
+      job.updatedAt = nowIso();
+      persistJob(job);
+
+      // 用改好的新 2FA + 同代理接力进入阶段 2（Codex OAuth 上号 & 推送 CPR）
+      entry.secrets.totpSecret = rotResult.newTotp.secret;
+      entry.secrets.totpDigits = rotResult.newTotp.digits || 6;
+      entry.secrets.totpPeriod = rotResult.newTotp.period || 30;
+      entry.secrets.twoFactorCode = null;
+      entry.secrets.phase2 = true;
+      entry.secrets.imapDomainMap = eff.imapDomainMap || "";
+      if (rotResult.geo?.timezone && !entry.secrets.timezone) {
+        entry.secrets.timezone = rotResult.geo.timezone;
+      }
+      addJobLog(
+        job,
+        "═══ 阶段 2/2：新 2FA 已生效并全设备登出，使用同代理 + 新 2FA 开始上号并推送 CPR ═══",
+        "success",
+      );
+      await sleep(2000);
+    }
+
+    if (job.cpr?.enabled) {
+      try {
         const flow = await activeCprClient.startOpenAiOAuth({
-          outboundProxyId: managedProxy.id,
+          outboundProxyId: job.cpr.proxyId,
           name: "",
         });
         entry.secrets.externalAuthorizationUrl = flow.authorizationUrl;
         job.cpr.flowId = flow.flowId;
         job.cpr.flowExpiresAt = flow.expiresAt;
         job.cpr.status = "waiting_auth";
-        addJobLog(job, `CPR OAuth 流程已创建（flowId=${flow.flowId.slice(0, 8)}…）`);
+        addJobLog(job, `CPR OAuth 流程已创建（flowId=${flow.flowId.slice(0, 8)}…，绑定代理 ${job.cpr.proxyName || job.cpr.proxyId}）`);
       } catch (error) {
         throw new OnboardError("CPR_START_FAILED", `CPR OAuth 启动失败: ${error.message}`);
       }
@@ -931,6 +1264,7 @@ async function executeEntry(entry) {
       persistJob(job);
     }
 
+    entry.secrets.imapDomainMap = eff.imapDomainMap || "";
     const result = await runOnboarding(job, entry.secrets, hooks);
     job.callbackUrl = result.callbackUrl;
     job.callback = result.callback;
@@ -984,7 +1318,10 @@ async function executeEntry(entry) {
       "success",
     );
   } catch (error) {
-    const code = error instanceof OnboardError ? error.code : (error.code || "INTERNAL_ERROR");
+    const code =
+      error instanceof OnboardError || error instanceof RotateError
+        ? error.code
+        : (error.code || "INTERNAL_ERROR");
     const cancelled = code === "CANCELLED" || entry.cancelRequested;
     if (job.cpr?.enabled && job.cpr.status !== "imported") {
       job.cpr.status = "failed";
@@ -1015,6 +1352,10 @@ async function executeEntry(entry) {
       entry.secrets.twoFactorCode = null;
       entry.secrets.emailOtp = null;
       entry.secrets.relayUri = null;
+      entry.secrets.mailUrl = null;
+      entry.secrets.mailImapUrl = null;
+      entry.secrets.mailPassword = null;
+      entry.secrets.mailRaw = null;
       entry.secrets = null;
     }
     entry.context = null;
@@ -1035,29 +1376,27 @@ async function executeEntry(entry) {
     } else {
       job.profile = { ...(job.profile || {}), retention: "kept" };
     }
-    activeJobId = null;
-    activeEntry = null;
+    releaseReservedCprProxy(entry);
+    activeEntries.delete(job.id);
     persistJob(job);
     setImmediate(drainQueue);
   }
 }
 
 function drainQueue() {
-  if (activeJobId || jobQueue.length === 0) {
-    return;
-  }
-  while (jobQueue.length > 0) {
+  const maxConc = Math.max(1, Number(settingsStore.getEffective().maxConcurrency || 5));
+  while (activeEntries.size < maxConc && jobQueue.length > 0) {
     const next = jobQueue.shift();
     if (!next || next.cancelRequested || next.job.status !== "queued") {
       continue;
     }
+    activeEntries.set(next.job.id, next);
     executeEntry(next).catch((error) => {
       console.error("executeEntry fatal:", error);
-      activeJobId = null;
-      activeEntry = null;
+      releaseReservedCprProxy(next);
+      activeEntries.delete(next.job.id);
       setImmediate(drainQueue);
     });
-    return;
   }
 }
 
@@ -1067,12 +1406,17 @@ function cancelQueuedEntry(entry) {
     jobQueue.splice(idx, 1);
   }
   entry.cancelRequested = true;
+  releaseReservedCprProxy(entry);
   if (entry.secrets) {
     entry.secrets.password = "";
     entry.secrets.totpSecret = null;
     entry.secrets.twoFactorCode = null;
     entry.secrets.emailOtp = null;
     entry.secrets.relayUri = null;
+    entry.secrets.mailUrl = null;
+    entry.secrets.mailImapUrl = null;
+    entry.secrets.mailPassword = null;
+    entry.secrets.mailRaw = null;
     entry.secrets = null;
   }
   entry.job.status = "cancelled";
@@ -1125,6 +1469,33 @@ function createJob(parsed, options = {}) {
       webrtcIps: [],
     },
     oauth: null,
+    firstLogin: parsed.firstLogin
+      ? {
+          enabled: true,
+          status: "pending",
+          mailType: parsed.mailType || null,
+          mailConfigured: Boolean(parsed.mailRaw),
+          oldTotpProvided: Boolean(parsed.totpSecret),
+          oldTotpDisabled: false,
+          oldTotpSkipped: false,
+          newTotpSecret: null,
+          newTotpDigits: 6,
+          newTotpPeriod: 30,
+          newTotpAlgorithm: "sha1",
+          newTotpEnabled: false,
+          newTotpCapturedAt: null,
+          recoveryCodes: [],
+          linkedAppsDisconnected: false,
+          linkedAppsDisconnectedCount: 0,
+          loggedOutAll: false,
+          loggedOutAllAt: null,
+          rotatedAt: null,
+          exportLine: null,
+          exportLine3: null,
+          exportLine4: null,
+          error: null,
+        }
+      : { enabled: false },
     cpr: parsed.importToCpr
       ? {
         enabled: true,
@@ -1175,6 +1546,12 @@ function createJob(parsed, options = {}) {
     cprProxyAutoPicked: Boolean(parsed.cprProxyAutoPicked),
     cprApiUrlOverride: parsed.cprApiUrlOverride || null,
     externalAuthorizationUrl: null,
+    firstLogin: Boolean(parsed.firstLogin),
+    mailType: parsed.mailType || null,
+    mailUrl: parsed.mailUrl || null,
+    mailImapUrl: parsed.mailImapUrl || null,
+    mailPassword: parsed.mailPassword || null,
+    mailRaw: parsed.mailRaw || null,
   };
   const entry = {
     job,
@@ -1182,13 +1559,18 @@ function createJob(parsed, options = {}) {
     cancelRequested: false,
     context: null,
     pendingInput: null,
+    reservedCprProxyId: null,
   };
+  if (parsed.cprProxyAutoPicked && parsed.cprProxyId) {
+    reservedCprProxyIds.set(parsed.cprProxyId, job.id);
+    entry.reservedCprProxyId = parsed.cprProxyId;
+  }
   jobs.set(job.id, entry);
   meta.lastJobId = job.id;
   meta.lastUsedAt = now;
   saveProfiles();
-  if (activeJobId || jobQueue.length > 0) {
-    addJobLog(job, `已加入串行队列（当前排第 ${jobQueue.length + 1} 位）`);
+  if (activeEntries.size >= eff.maxConcurrency || jobQueue.length > 0) {
+    addJobLog(job, `已加入并发队列（当前排第 ${jobQueue.length + 1} 位 · 最大 ${eff.maxConcurrency} 并发）`);
   } else {
     persistJob(job);
   }
@@ -1375,13 +1757,17 @@ async function handleRequest(req, res) {
       return;
     }
     const eff = settingsStore.getEffective();
+    const activeJobIds = getActiveJobIds();
     sendJson(res, 200, {
       ok: true,
       initialized,
       authenticated: true,
       browser: BROWSER_PATH,
       browserExists: fs.existsSync(BROWSER_PATH),
-      activeJobId,
+      activeJobId: getPrimaryActiveJobId(),
+      activeJobIds,
+      activeCount: activeJobIds.length,
+      maxConcurrency: eff.maxConcurrency,
       queuedCount: jobQueue.length,
       callbackUri: CALLBACK_URI,
       supportedProxySchemes: ["http", "socks5", "socks5h"],
@@ -1390,7 +1776,7 @@ async function handleRequest(req, res) {
       cprApiUrl: eff.cprApiUrl || null,
       cprPublicUrl: eff.cprPublicUrl || null,
       macosDefaultVersion: eff.macosDefaultVersion,
-      singleConcurrency: true,
+      singleConcurrency: eff.maxConcurrency <= 1,
       now: nowIso(),
     });
     return;
@@ -1435,6 +1821,7 @@ async function handleRequest(req, res) {
     } catch (error) {
       throw httpError(400, "INVALID_SETTINGS", error.message);
     }
+    setImmediate(drainQueue);
     sendJson(res, 200, { ok: true, settings: updated });
     return;
   }
@@ -1550,9 +1937,54 @@ async function handleRequest(req, res) {
       cprApiUrl: eff.cprApiUrl || null,
       cprPublicUrl: eff.cprPublicUrl || null,
       macosDefaultVersion: eff.macosDefaultVersion,
-      singleConcurrency: true,
+      maxConcurrency: eff.maxConcurrency,
+      singleConcurrency: eff.maxConcurrency <= 1,
       browser: BROWSER_PATH,
     });
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/first-login/export") {
+    const format = String(url.searchParams.get("format") || "preview").toLowerCase();
+    const includeFourth = url.searchParams.get("includeFourth") !== "0";
+    const includePartial = url.searchParams.get("includePartial") === "1";
+    const deduplicateByEmail = url.searchParams.get("dedup") !== "0";
+    const download = url.searchParams.get("download") === "1";
+    const payload = buildFirstLoginExportPayload({
+      includeFourth,
+      includePartial,
+      deduplicateByEmail,
+    });
+    const stamp = nowIso().replace(/[:.]/g, "-").slice(0, 19);
+    if (format === "txt") {
+      const body = Buffer.from(payload.text, "utf8");
+      res.writeHead(200, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Content-Length": body.length,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        ...(download
+          ? { "Content-Disposition": `attachment; filename="fp-onboard-rotated-${stamp}.txt"` }
+          : {}),
+      });
+      res.end(body);
+      return;
+    }
+    if (format === "json") {
+      const body = Buffer.from(JSON.stringify(payload, null, 2), "utf8");
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": body.length,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        ...(download
+          ? { "Content-Disposition": `attachment; filename="fp-onboard-rotated-${stamp}.json"` }
+          : {}),
+      });
+      res.end(body);
+      return;
+    }
+    sendJson(res, 200, { ok: true, ...payload });
     return;
   }
 
@@ -1563,12 +1995,22 @@ async function handleRequest(req, res) {
       .sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)))
       .slice(0, limit)
       .map(jobSummary);
+    const firstLoginExportCount = getFirstLoginExportableJobs({
+      includePartial: true,
+      deduplicateByEmail: true,
+    }).length;
+    const eff = settingsStore.getEffective();
+    const activeJobIds = getActiveJobIds();
     sendJson(res, 200, {
       ok: true,
       items,
-      activeJobId,
+      activeJobId: getPrimaryActiveJobId(),
+      activeJobIds,
+      activeCount: activeJobIds.length,
+      maxConcurrency: eff.maxConcurrency,
       queuedCount: jobQueue.length,
       queueIds: jobQueue.map((e) => e.job.id),
+      firstLoginExportCount,
     });
     return;
   }
@@ -1576,7 +2018,7 @@ async function handleRequest(req, res) {
   if (method === "DELETE" && pathname === "/api/jobs") {
     let deletedCount = 0;
     for (const [jobId, entry] of [...jobs.entries()]) {
-      if (jobId === activeJobId || entry.job.status === "queued") {
+      if (activeEntries.has(jobId) || entry.job.status === "queued") {
         continue;
       }
       burnProfile(entry.job, { onlyIfLastJob: true });
@@ -1595,7 +2037,7 @@ async function handleRequest(req, res) {
     sendJson(res, 200, {
       ok: true,
       deletedCount,
-      skippedActive: Boolean(activeJobId),
+      skippedActive: activeEntries.size > 0,
       remainingQueued: jobQueue.length,
     });
     return;
@@ -1608,17 +2050,19 @@ async function handleRequest(req, res) {
       cancelQueuedEntry(entry);
       cancelledQueued += 1;
     }
-    let cancelledActive = false;
-    if (body?.cancelActive && activeEntry) {
-      activeEntry.cancelRequested = true;
-      addJobLog(activeEntry.job, "收到急停请求，正在关闭当前浏览器", "warn");
-      if (activeEntry.pendingInput) {
-        activeEntry.pendingInput.reject(new OnboardError("CANCELLED", "任务已取消"));
+    let cancelledActive = 0;
+    if (body?.cancelActive && activeEntries.size > 0) {
+      for (const entry of [...activeEntries.values()]) {
+        entry.cancelRequested = true;
+        addJobLog(entry.job, "收到急停请求，正在关闭当前浏览器", "warn");
+        if (entry.pendingInput) {
+          entry.pendingInput.reject(new OnboardError("CANCELLED", "任务已取消"));
+        }
+        if (entry.context) {
+          await entry.context.close().catch(() => {});
+        }
+        cancelledActive += 1;
       }
-      if (activeEntry.context) {
-        await activeEntry.context.close().catch(() => {});
-      }
-      cancelledActive = true;
     }
     sendJson(res, 200, { ok: true, cancelledQueued, cancelledActive });
     return;
@@ -1641,10 +2085,19 @@ async function handleRequest(req, res) {
     }
     try {
       const raw = await client.listAllProxies();
-      const items = sortCprProxies(raw.map(normalizeCprProxyItem));
+      const items = sortCprProxies(raw.map(normalizeCprProxyItem)).map((item) => ({
+        ...item,
+        inFlight: reservedCprProxyIds.has(item.id),
+      }));
       const enabledItems = items.filter((item) => item.enabled);
       const unusedItems = enabledItems.filter((item) => item.accountCount === 0);
-      const autoPick = unusedItems.find((item) => item.credentialsReady) || unusedItems[0] || null;
+      const freeUnusedItems = unusedItems.filter((item) => !item.inFlight);
+      const autoPick =
+        freeUnusedItems.find((item) => item.credentialsReady)
+        || freeUnusedItems[0]
+        || unusedItems.find((item) => item.credentialsReady)
+        || unusedItems[0]
+        || null;
       sendJson(res, 200, {
         ok: true,
         configured: true,
@@ -1726,8 +2179,8 @@ async function handleRequest(req, res) {
     }
 
     const first = parsedList[0];
-    if (first.importToCpr && first.proxyMode === "auto" && !activeJobId && jobQueue.length === 0) {
-      const precheck = await resolveCprProxyForJob(first);
+    if (first.importToCpr && first.proxyMode === "auto" && activeEntries.size === 0 && jobQueue.length === 0) {
+      const precheck = await withCprProxyLock(() => resolveCprProxyForJob(first));
       parsedList[0] = precheck;
     } else if (first.proxyMode === "cpr" && first.cprProxyId) {
       const resolvedSingle = await resolveCprProxyForJob(first);
@@ -1756,6 +2209,8 @@ async function handleRequest(req, res) {
       count: createdJobs.length,
       jobId: createdJobs[0]?.id,
       jobs: createdJobs,
+      activeCount: activeEntries.size,
+      maxConcurrency: settingsStore.getEffective().maxConcurrency,
       queuedCount: jobQueue.length,
     });
     return;
@@ -1765,12 +2220,21 @@ async function handleRequest(req, res) {
     const input = await readJsonBody(req);
     const parsed = validateAndParseInput(input);
     const shouldDefer =
-      Boolean(activeJobId || jobQueue.length > 0)
+      Boolean(activeEntries.size > 0 || jobQueue.length > 0)
       && parsed.proxyMode === "auto"
       && Boolean(parsed.importToCpr);
-    const ready = shouldDefer ? parsed : await resolveCprProxyForJob(parsed);
+    const ready = shouldDefer
+      ? parsed
+      : await withCprProxyLock(() => resolveCprProxyForJob(parsed));
     const job = createJob(ready, { deferCprProxy: shouldDefer });
-    sendJson(res, 202, { ok: true, jobId: job.id, job, queuedCount: jobQueue.length });
+    sendJson(res, 202, {
+      ok: true,
+      jobId: job.id,
+      job,
+      activeCount: activeEntries.size,
+      maxConcurrency: settingsStore.getEffective().maxConcurrency,
+      queuedCount: jobQueue.length,
+    });
     return;
   }
 
@@ -1782,10 +2246,15 @@ async function handleRequest(req, res) {
       throw httpError(404, "JOB_NOT_FOUND", "任务不存在");
     }
     if (method === "GET" && !action) {
+      const eff = settingsStore.getEffective();
+      const activeJobIds = getActiveJobIds();
       sendJson(res, 200, {
         ok: true,
         job: entry.job,
-        activeJobId,
+        activeJobId: getPrimaryActiveJobId(),
+        activeJobIds,
+        activeCount: activeJobIds.length,
+        maxConcurrency: eff.maxConcurrency,
         queuedCount: jobQueue.length,
         queuePosition: entry.job.status === "queued" ? jobQueue.indexOf(entry) + 1 : 0,
       });
@@ -1800,10 +2269,23 @@ async function handleRequest(req, res) {
       return;
     }
     if (method === "POST" && action === "input") {
-      if (activeJobId !== jobId || !entry.pendingInput) {
+      if (!activeEntries.has(jobId) || !entry.pendingInput) {
         throw httpError(409, "NO_PENDING_INPUT", "当前任务未处于等待输入状态");
       }
       const body = await readJsonBody(req);
+      if (entry.pendingInput.kind === "workspace") {
+        const index =
+          body?.index !== undefined && body?.index !== null && Number.isInteger(Number(body.index))
+            ? Number(body.index)
+            : null;
+        const label = String(body?.label ?? body?.choice ?? "").trim();
+        if (index === null && !label) {
+          throw httpError(400, "INVALID_WORKSPACE_CHOICE", "请选择一个工作区");
+        }
+        entry.pendingInput.resolve({ index, label });
+        sendJson(res, 200, { ok: true, jobId, status: "running" });
+        return;
+      }
       if (entry.pendingInput.kind === "phone_number") {
         const rawPhone = String(body?.phone ?? body?.code ?? "").replace(/[\s\-().]+/g, "");
         if (!/^\+\d{7,15}$/.test(rawPhone)) {
@@ -1832,7 +2314,7 @@ async function handleRequest(req, res) {
         sendJson(res, 200, { ok: true, jobId, status: "cancelled", queuedCount: jobQueue.length });
         return;
       }
-      if (activeJobId !== jobId) {
+      if (!activeEntries.has(jobId)) {
         throw httpError(409, "JOB_NOT_ACTIVE", "任务当前不在运行或排队中");
       }
       entry.cancelRequested = true;
@@ -1847,7 +2329,7 @@ async function handleRequest(req, res) {
       return;
     }
     if (method === "DELETE" && !action) {
-      if (activeJobId === jobId || entry.job.status === "queued") {
+      if (activeEntries.has(jobId) || entry.job.status === "queued") {
         throw httpError(409, "JOB_ACTIVE", "任务运行或排队中，请先取消再删除");
       }
       const burn = burnProfile(entry.job, { onlyIfLastJob: true });
@@ -1897,9 +2379,11 @@ server.listen(PORT, HOST, () => {
 });
 
 process.on("SIGTERM", () => {
-  if (activeEntry?.context) {
-    activeEntry.cancelRequested = true;
-    activeEntry.context.close().catch(() => {});
+  for (const entry of activeEntries.values()) {
+    entry.cancelRequested = true;
+    if (entry.context) {
+      entry.context.close().catch(() => {});
+    }
   }
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000).unref();

@@ -1,6 +1,6 @@
 {
   "name": "fp-onboard",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "Single-job Fingerprint Chromium onboarding worker for OpenAI Codex OAuth callback capture",
   "main": "server.js",
@@ -12,6 +12,9 @@
     "test:all": "npm test && npm run test:socks && npm run test:mock"
   },
   "dependencies": {
-    "playwright-core": "1.66.1"
+    "imapflow": "^2.15.3",
+    "jsqr": "1.4.0",
+    "playwright-core": "1.66.1",
+    "pngjs": "7.0.0"
   }
 }

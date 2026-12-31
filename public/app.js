@@ -23,6 +23,31 @@ const STEP_LABELS = {
   callback: "捕获回调",
   done: "完成",
 };
+const FIRST_LOGIN_STEP_STAGES = [
+  { key: "launching", label: "启动", steps: ["queued", "launching"] },
+  { key: "geo", label: "出口预检", steps: ["geo"] },
+  { key: "mfa_rotate", label: "首登换2FA", steps: ["mfa_login", "mfa_security", "mfa_disable_old", "mfa_enable_new", "mfa_bind_new"] },
+  { key: "mfa_logout", label: "踢出设备", steps: ["mfa_disconnect", "mfa_logout", "mfa_done"] },
+  { key: "phase2_login", label: "新2FA上号", steps: ["phase2_launch", "login", "email", "password", "2fa"] },
+  { key: "consent", label: "确认授权", steps: ["consent"] },
+  { key: "callback", label: "捕获回调", steps: ["callback"] },
+  { key: "done", label: "完成导出", steps: ["done"] },
+];
+const FIRST_LOGIN_SUBSTEP_LABELS = {
+  mfa_login: "首登中",
+  mfa_security: "安全设置",
+  mfa_disable_old: "关旧2FA",
+  mfa_enable_new: "取新密钥",
+  mfa_bind_new: "绑新2FA",
+  mfa_disconnect: "断连应用",
+  mfa_logout: "退出设备",
+  mfa_done: "换绑完成",
+  phase2_launch: "重启上号",
+  login: "OAuth页",
+  email: "填邮箱",
+  password: "填密码",
+  "2fa": "新2FA验证",
+};
 const STATUS_LABELS = {
   idle: "空闲",
   queued: "排队中",
@@ -55,7 +80,12 @@ let cprProxyState = {
 };
 let recentJobs = [];
 let activeServerJobId = null;
+let activeServerJobIds = [];
+let serverActiveCount = 0;
+let serverMaxConcurrency = 5;
 let serverQueuedCount = 0;
+let activeListPollTimer = null;
+let firstLoginExportCount = 0;
 let batchAccounts = [];
 let submittingJob = false;
 let clearCprKeyFlag = false;
@@ -151,6 +181,7 @@ $("themeToggle").addEventListener("click", () => {
 function showAuthGate(initialized) {
   clearTimeout(pollTimer);
   clearInterval(elapsedTimer);
+  stopActiveListPolling();
   $("appShell").hidden = true;
   $("settingsModal").hidden = true;
   $("authGate").hidden = false;
@@ -312,8 +343,11 @@ async function openSettingsModal() {
     $("setMacosVersion").value = s.macosDefaultVersion || "27.3.1";
     $("setDefaultLocale").value = s.defaultLocale || "en-US";
     $("setProfileRetention").value = s.profileRetention || "burn";
+    $("setMaxConcurrency").value = String(s.maxConcurrency || 5);
     $("setJobTimeoutSec").value = String(s.jobTimeoutSec || 420);
     $("setManualTimeoutSec").value = String(s.manualInputTimeoutSec || 240);
+    $("setSlowProxyMode").checked = Boolean(s.slowProxyMode);
+    $("setImapDomainMap").value = s.imapDomainMap || "";
   } catch (error) {
     showToast(error.message || "读取设置失败", "err");
   }
@@ -419,8 +453,11 @@ $("settingsForm").addEventListener("submit", async (event) => {
       macosDefaultVersion: $("setMacosVersion").value.trim(),
       defaultLocale: $("setDefaultLocale").value.trim(),
       profileRetention: $("setProfileRetention").value,
+      maxConcurrency: Number($("setMaxConcurrency").value || 5),
       jobTimeoutSec: Number($("setJobTimeoutSec").value || 420),
       manualInputTimeoutSec: Number($("setManualTimeoutSec").value || 240),
+      slowProxyMode: $("setSlowProxyMode").checked,
+      imapDomainMap: $("setImapDomainMap").value.trim(),
     };
     if (clearCprKeyFlag) {
       payload.clearCprAdminKey = true;
@@ -782,12 +819,36 @@ $("credImportForm").addEventListener("submit", async (event) => {
   }
 });
 
-/* 实时登录模式提示 */
+/* 实时登录模式提示 & 新号首登开关联动 */
+function updateFirstLoginUi() {
+  const enabled = $("firstLogin").checked;
+  $("firstLoginToggleRow").classList.toggle("is-enabled", enabled);
+  $("mailFieldRow").hidden = !enabled && !$("mailField").value.trim();
+  updateModeBanner();
+  updateSubmitButton();
+}
+
+$("firstLogin").addEventListener("change", updateFirstLoginUi);
+
 function updateModeBanner() {
+  const firstLogin = $("firstLogin").checked;
   const hasPwd = Boolean($("password").value);
   const hasTotp = Boolean($("totpSecret").value.trim() || $("twoFactorCode").value.trim());
+  const hasMail = Boolean($("mailField").value.trim());
   const banner = $("modeBanner");
   const text = $("modeBannerText");
+  if (firstLogin) {
+    if (!hasPwd) {
+      banner.className = "mode-banner manual";
+      text.textContent = "新号首登模式 · 请填写账号密码（改 2FA、退出设备并导出完整新账密必需）";
+    } else {
+      banner.className = "mode-banner auto";
+      const mailNote = hasMail ? "自动邮箱取码" : "邮箱码按需手填";
+      const totpNote = hasTotp ? "旧 2FA 自动填" : "无旧 2FA/按需手填";
+      text.textContent = `新号首登模式 · 同代理换 2FA + 踢设备（${totpNote} / ${mailNote}）→ 新 2FA 上号入库 CPR`;
+    }
+    return;
+  }
   if (hasPwd && hasTotp) {
     banner.className = "mode-banner auto";
     text.textContent = "密码登录 · 2FA 自动填写（全程免值守）";
@@ -803,11 +864,11 @@ function updateModeBanner() {
   }
 }
 
-for (const id of ["password", "totpSecret", "twoFactorCode"]) {
+for (const id of ["password", "totpSecret", "twoFactorCode", "mailField"]) {
   $(id).addEventListener("input", updateModeBanner);
 }
 
-/* 快捷导入框（支持单行填表 + 多行批量排队；自动识别前置备注、后置邮箱URL等） */
+/* 快捷导入框（支持单行填表 + 多行批量排队；自动识别备注、2FA、邮箱 IMAP 密码或 HTTP 接码链接） */
 function isEmailToken(value) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(value || "").trim());
 }
@@ -816,9 +877,18 @@ function isHttpUrlToken(value) {
   return /^https?:\/\//i.test(String(value || "").trim());
 }
 
+function isImapUrlToken(value) {
+  return /^imaps?:\/\//i.test(String(value || "").trim());
+}
+
+function isPlaceholderToken(value) {
+  const s = String(value || "").trim().toLowerCase();
+  return !s || ["-", "none", "null", "no", "无", "未开启"].includes(s);
+}
+
 function classifyTotpToken(value) {
   const raw = String(value || "").trim();
-  if (!raw || isHttpUrlToken(raw)) return null;
+  if (!raw || isHttpUrlToken(raw) || isImapUrlToken(raw) || isPlaceholderToken(raw)) return null;
   if (/^otpauth:\/\//i.test(raw)) {
     return { totpSecret: raw, twoFactorCode: "" };
   }
@@ -865,26 +935,41 @@ function tryParseAccountLine(text) {
     return null;
   }
   const email = parts[emailIdx];
-  const rest = parts.slice(emailIdx + 1).filter((s) => s.length > 0);
+  const restRaw = parts.slice(emailIdx + 1);
 
   let password = "";
   let totpSecret = "";
   let twoFactorCode = "";
+  let mailField = "";
 
-  if (rest.length > 0) {
-    const first = rest[0];
-    const firstAsTotp = rest.length === 1 ? classifyTotpToken(first) : null;
-    if (!isHttpUrlToken(first) && !(firstAsTotp && /^otpauth:\/\//i.test(first))) {
+  if (restRaw.length > 0) {
+    const first = restRaw[0] || "";
+    const firstAsTotp = restRaw.length === 1 ? classifyTotpToken(first) : null;
+    if (first && !isHttpUrlToken(first) && !isImapUrlToken(first) && !(firstAsTotp && /^otpauth:\/\//i.test(first))) {
       password = first;
     }
-    const totpCandidates = password ? rest.slice(1) : rest;
-    for (const token of totpCandidates) {
-      const classified = classifyTotpToken(token);
+    const tail = password ? restRaw.slice(1) : restRaw;
+    let totpIndex = -1;
+    for (let i = 0; i < tail.length; i += 1) {
+      const classified = classifyTotpToken(tail[i]);
       if (classified) {
         totpSecret = classified.totpSecret;
         twoFactorCode = classified.twoFactorCode;
+        totpIndex = i;
         break;
       }
+    }
+    // 第 4 段邮箱取码地址 / IMAP 密码识别：
+    // 1) 明确带 http(s):// 或 imap(s):// 的任意尾段
+    // 2) 若在 2FA 之后还有一段非空非占位符字段（如 GMX/Firstmail 邮箱密码）
+    // 3) 若 2FA 位置是占位符（如 "-" / "无" / 空）且后面还有一段字段
+    const urlToken = tail.find((t, idx) => idx !== totpIndex && (isHttpUrlToken(t) || isImapUrlToken(t)));
+    if (urlToken) {
+      mailField = urlToken;
+    } else if (totpIndex >= 0 && tail[totpIndex + 1] && !isPlaceholderToken(tail[totpIndex + 1])) {
+      mailField = tail[totpIndex + 1];
+    } else if (totpIndex < 0 && tail.length >= 2 && isPlaceholderToken(tail[0]) && !isPlaceholderToken(tail[1])) {
+      mailField = tail[1];
     }
   }
 
@@ -893,14 +978,18 @@ function tryParseAccountLine(text) {
     password,
     totpSecret,
     twoFactorCode,
+    mailField,
   };
 }
 
 function accountModeTag(acc) {
-  if (acc.password && (acc.totpSecret || acc.twoFactorCode)) return "密码+自动2FA";
-  if (acc.password) return "密码+手填2FA";
-  if (acc.totpSecret || acc.twoFactorCode) return "邮箱码+自动2FA";
-  return "邮箱码登录";
+  const mailTag = acc.mailField
+    ? (isHttpUrlToken(acc.mailField) ? "+接码URL" : "+IMAP")
+    : "";
+  if (acc.password && (acc.totpSecret || acc.twoFactorCode)) return `密码+2FA${mailTag}`;
+  if (acc.password) return `密码+无2FA${mailTag}`;
+  if (acc.totpSecret || acc.twoFactorCode) return `邮箱码+2FA${mailTag}`;
+  return `邮箱码登录${mailTag}`;
 }
 
 function applySingleAccount(parsed, silent = false) {
@@ -908,6 +997,8 @@ function applySingleAccount(parsed, silent = false) {
   $("password").value = parsed.password || "";
   $("totpSecret").value = parsed.totpSecret || "";
   $("twoFactorCode").value = parsed.twoFactorCode || "";
+  $("mailField").value = parsed.mailField || "";
+  $("mailFieldRow").hidden = !$("firstLogin").checked && !parsed.mailField;
   updateModeBanner();
   if (!silent) {
     showToast("已自动填入账号信息", "ok");
@@ -923,15 +1014,24 @@ function updateSubmitButton() {
     $("startBtnText").textContent = "提交中…";
     return;
   }
-  const isQueueBusy = Boolean(activeServerJobId || serverQueuedCount > 0);
+  const isQueueFull = serverActiveCount >= serverMaxConcurrency || serverQueuedCount > 0;
+  const isFirst = $("firstLogin").checked;
   if (batchAccounts.length >= 2) {
-    $("startBtnText").textContent = isQueueBusy
-      ? `追加批量排队（${batchAccounts.length} 个账号）`
-      : `批量排队上号（${batchAccounts.length} 个账号）`;
-  } else if (isQueueBusy) {
-    $("startBtnText").textContent = "加入排队";
+    if (isFirst) {
+      $("startBtnText").textContent = isQueueFull
+        ? `追加新号首登并发（${batchAccounts.length} 个）`
+        : `批量新号首登（${batchAccounts.length} 个账号）`;
+    } else {
+      $("startBtnText").textContent = isQueueFull
+        ? `追加批量并发（${batchAccounts.length} 个账号）`
+        : `批量并发上号（${batchAccounts.length} 个账号）`;
+    }
+  } else if (isQueueFull) {
+    $("startBtnText").textContent = isFirst ? "加入新号首登排队" : "加入排队";
+  } else if (serverActiveCount > 0) {
+    $("startBtnText").textContent = isFirst ? "并发启动新号首登" : "并发开始上号";
   } else {
-    $("startBtnText").textContent = "开始上号";
+    $("startBtnText").textContent = isFirst ? "开始新号首登" : "开始上号";
   }
 }
 
@@ -957,7 +1057,7 @@ function renderBatchPreview(validList, invalidCount) {
     .join("");
   const moreParts = [];
   if (validList.length > shown.length) {
-    moreParts.push(`还有 ${validList.length - shown.length} 个账号将按顺序串行排队`);
+    moreParts.push(`还有 ${validList.length - shown.length} 个账号将按最大 ${serverMaxConcurrency} 并发执行`);
   }
   if (invalidCount > 0) {
     moreParts.push(`已忽略 ${invalidCount} 行无法识别的内容`);
@@ -1012,6 +1112,7 @@ function handleQuickImportInput(silent = true) {
     const tags = ["邮箱"];
     if (valid[0].password) tags.push("密码");
     if (valid[0].totpSecret || valid[0].twoFactorCode) tags.push("2FA");
+    if (valid[0].mailField) tags.push(isHttpUrlToken(valid[0].mailField) ? "接码URL" : "IMAP");
     box.classList.add("parsed");
     status.hidden = false;
     status.className = "import-status";
@@ -1057,14 +1158,23 @@ async function loadHealth() {
   try {
     const data = await api("/api/health");
     activeServerJobId = data.activeJobId || null;
+    activeServerJobIds = Array.isArray(data.activeJobIds) ? data.activeJobIds : (activeServerJobId ? [activeServerJobId] : []);
+    serverActiveCount = Number(data.activeCount ?? activeServerJobIds.length);
+    if (Number.isInteger(Number(data.maxConcurrency)) && Number(data.maxConcurrency) >= 1) {
+      serverMaxConcurrency = Number(data.maxConcurrency);
+    }
     serverQueuedCount = Number(data.queuedCount || 0);
     updateQueueBar();
     updateSubmitButton();
     if (data.browserExists) {
       pill.className = "health-pill ok";
-      text.textContent = data.activeJobId
-        ? (serverQueuedCount > 0 ? `执行中 · 排队 ${serverQueuedCount}` : "执行中")
-        : "浏览器就绪";
+      if (serverActiveCount > 0) {
+        text.textContent = serverQueuedCount > 0
+          ? `并发 ${serverActiveCount}/${serverMaxConcurrency} · 排队 ${serverQueuedCount}`
+          : `并发 ${serverActiveCount}/${serverMaxConcurrency}`;
+      } else {
+        text.textContent = "浏览器就绪";
+      }
     } else {
       pill.className = "health-pill bad";
       text.textContent = "浏览器缺失";
@@ -1079,18 +1189,89 @@ async function loadHealth() {
   }
 }
 
+function activeChipStepText(item) {
+  if (item.status === "waiting_input") {
+    const k = item.pendingInputKind;
+    if (k === "phone_number") return "需填手机号";
+    if (k === "sms_otp") return "需短信码";
+    if (k === "email_otp") return "需邮箱码";
+    if (k === "workspace") return "需选工作区";
+    return "需 2FA 码";
+  }
+  return FIRST_LOGIN_SUBSTEP_LABELS[item.step] || STEP_LABELS[item.step] || "运行中";
+}
+
 function updateQueueBar() {
   const bar = $("queueBar");
   const pill = $("queueMiniPill");
-  if (serverQueuedCount > 0) {
-    bar.hidden = false;
-    $("queueBarText").textContent = activeServerJobId
-      ? `串行队列运行中 · 当前执行 1 个，后方还有 ${serverQueuedCount} 个排队`
-      : `队列中有 ${serverQueuedCount} 个账号等待启动`;
-    pill.textContent = `排队 ${serverQueuedCount}`;
+  const strip = $("activeJobsStrip");
+  const clearBtn = $("clearQueueBtn");
+  const showBar = serverActiveCount > 1 || serverQueuedCount > 0 || (serverActiveCount === 1 && activeServerJobIds.length > 0 && activeServerJobIds[0] !== currentJobId);
+
+  if (serverActiveCount > 0 || serverQueuedCount > 0) {
+    bar.hidden = !showBar;
+    const parts = [];
+    if (serverActiveCount > 0) parts.push(`并发运行中 ${serverActiveCount}/${serverMaxConcurrency}`);
+    if (serverQueuedCount > 0) parts.push(`后方排队 ${serverQueuedCount} 个`);
+    $("queueBarText").textContent = parts.join(" · ");
+    clearBtn.hidden = serverQueuedCount === 0;
+    pill.textContent = serverQueuedCount > 0
+      ? `${serverActiveCount}/${serverMaxConcurrency} · 排队 ${serverQueuedCount}`
+      : `运行 ${serverActiveCount}/${serverMaxConcurrency}`;
+
+    const activeItems = recentJobs.filter((j) => activeServerJobIds.includes(j.id));
+    if (activeItems.length > 0 && showBar) {
+      strip.hidden = false;
+      strip.innerHTML = activeItems
+        .map((item) => {
+          const emailShort = String(item.email || "").split("@")[0] || item.id;
+          const selected = item.id === currentJobId ? " selected" : "";
+          const waiting = item.status === "waiting_input" ? " waiting-input" : "";
+          return `<button type="button" class="active-job-chip${selected}${waiting}" data-job-id="${escapeHtml(item.id)}" title="${escapeHtml(item.email)}">
+            <span class="chip-dot ${escapeHtml(item.status)}"></span>
+            <span>${escapeHtml(emailShort)}</span>
+            <span class="active-chip-step">${escapeHtml(activeChipStepText(item))}</span>
+          </button>`;
+        })
+        .join("");
+    } else {
+      strip.hidden = true;
+      strip.innerHTML = "";
+    }
+    ensureActiveListPolling();
   } else {
     bar.hidden = true;
-    pill.textContent = activeServerJobId ? "执行中" : "串行队列";
+    strip.hidden = true;
+    strip.innerHTML = "";
+    pill.textContent = serverMaxConcurrency > 1 ? `${serverMaxConcurrency} 并发` : "串行队列";
+    stopActiveListPolling();
+  }
+}
+
+function ensureActiveListPolling() {
+  if (activeListPollTimer) return;
+  activeListPollTimer = setInterval(async () => {
+    if (serverActiveCount === 0 && serverQueuedCount === 0) {
+      stopActiveListPolling();
+      return;
+    }
+    await loadJobList(false);
+    // If auto-follow is on and another concurrent job needs manual input while current job doesn't, jump to it
+    if ($("autoFollowCheck").checked && lastJob?.status !== "waiting_input") {
+      const waitingJob = recentJobs.find(
+        (item) => activeServerJobIds.includes(item.id) && item.status === "waiting_input" && item.id !== currentJobId,
+      );
+      if (waitingJob) {
+        await selectJob(waitingJob.id);
+      }
+    }
+  }, 2000);
+}
+
+function stopActiveListPolling() {
+  if (activeListPollTimer) {
+    clearInterval(activeListPollTimer);
+    activeListPollTimer = null;
   }
 }
 
@@ -1101,6 +1282,11 @@ async function loadConfig(applyDefaults = false) {
     cprConfigured = Boolean(data.cprConfigured);
     relayEnabledGlobal = Boolean(data.relayEnabled);
     relaySummaryGlobal = data.relaySummary || null;
+    if (Number.isInteger(Number(data.maxConcurrency)) && Number(data.maxConcurrency) >= 1) {
+      serverMaxConcurrency = Number(data.maxConcurrency);
+      updateQueueBar();
+      updateSubmitButton();
+    }
 
     if (relayEnabledGlobal && relaySummaryGlobal) {
       $("relayStrip").hidden = false;
@@ -1191,11 +1377,20 @@ function formatDuration(job) {
   return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
 }
 
+let historyExpanded = false;
+
 function renderHistory() {
   const list = $("historyList");
+  const bar = $("historyBar");
+  const expandBtn = $("toggleHistoryExpandBtn");
   $("historyCount").textContent = String(recentJobs.length);
   const clearableCount = recentJobs.filter((item) => FINISHED.has(item.status)).length;
   $("clearHistoryBtn").hidden = clearableCount === 0;
+  if (expandBtn) {
+    expandBtn.hidden = recentJobs.length <= 4;
+    expandBtn.textContent = historyExpanded ? "收起" : `展开全部 (${recentJobs.length})`;
+  }
+  bar.classList.toggle("expanded", historyExpanded && recentJobs.length > 4);
   if (!recentJobs.length) {
     list.innerHTML = `<span class="history-empty">暂无任务记录</span>`;
     return;
@@ -1216,10 +1411,17 @@ function renderHistory() {
 
 async function loadJobList(autoSelectFirst = false) {
   try {
-    const data = await api("/api/jobs?limit=30");
+    const data = await api("/api/jobs?limit=100");
     recentJobs = Array.isArray(data.items) ? data.items : [];
     activeServerJobId = data.activeJobId || null;
+    activeServerJobIds = Array.isArray(data.activeJobIds) ? data.activeJobIds : (activeServerJobId ? [activeServerJobId] : []);
+    serverActiveCount = Number(data.activeCount ?? activeServerJobIds.length);
+    if (Number.isInteger(Number(data.maxConcurrency)) && Number(data.maxConcurrency) >= 1) {
+      serverMaxConcurrency = Number(data.maxConcurrency);
+    }
     serverQueuedCount = Number(data.queuedCount || 0);
+    firstLoginExportCount = Number(data.firstLoginExportCount || 0);
+    updateExportBadge();
     updateQueueBar();
     updateSubmitButton();
     renderHistory();
@@ -1227,6 +1429,14 @@ async function loadJobList(autoSelectFirst = false) {
       await selectJob(activeServerJobId || recentJobs[0].id);
     }
   } catch {}
+}
+
+function updateExportBadge() {
+  const btn = $("openExportBtn");
+  const badge = $("exportCountBadge");
+  if (!btn || !badge) return;
+  badge.textContent = String(firstLoginExportCount);
+  btn.hidden = firstLoginExportCount === 0;
 }
 
 async function selectJob(jobId) {
@@ -1248,6 +1458,33 @@ async function selectJob(jobId) {
 
 $("historyList").addEventListener("click", (event) => {
   const chip = event.target.closest(".history-chip");
+  if (!chip) return;
+  const id = chip.dataset.jobId;
+  if (id && id !== currentJobId) {
+    selectJob(id);
+  }
+});
+
+$("historyList").addEventListener(
+  "wheel",
+  (event) => {
+    if (historyExpanded) return;
+    const list = $("historyList");
+    if (list.scrollWidth > list.clientWidth && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+      event.preventDefault();
+      list.scrollLeft += event.deltaY;
+    }
+  },
+  { passive: false },
+);
+
+$("toggleHistoryExpandBtn").addEventListener("click", () => {
+  historyExpanded = !historyExpanded;
+  renderHistory();
+});
+
+$("activeJobsStrip").addEventListener("click", (event) => {
+  const chip = event.target.closest(".active-job-chip");
   if (!chip) return;
   const id = chip.dataset.jobId;
   if (id && id !== currentJobId) {
@@ -1319,9 +1556,35 @@ function setBusy(busy, errorText) {
 }
 
 function renderSteps(job) {
-  const currentIndex = STEP_ORDER.indexOf(job.step);
   const failed = job.status === "failed" || job.status === "cancelled";
   const succeeded = job.status === "succeeded";
+  if (job.firstLogin?.enabled) {
+    let currentIndex = FIRST_LOGIN_STEP_STAGES.findIndex((stage) => stage.steps.includes(job.step));
+    if (currentIndex < 0) currentIndex = succeeded ? FIRST_LOGIN_STEP_STAGES.length - 1 : 0;
+    const subLabel = FIRST_LOGIN_SUBSTEP_LABELS[job.step] || "";
+    $("steps").innerHTML = FIRST_LOGIN_STEP_STAGES.map((stage, index) => {
+      let cls = "";
+      let mark = String(index + 1);
+      let label = stage.label;
+      if (succeeded || index < currentIndex) {
+        cls = "done";
+        mark = "✓";
+      } else if (!failed && index === currentIndex) {
+        cls = "active";
+        if (subLabel) label = subLabel;
+      } else if (failed && index === currentIndex) {
+        cls = "failed";
+        mark = "✕";
+        if (subLabel) label = subLabel;
+      }
+      return `<li class="${cls}">
+        <span class="step-idx">${mark}</span>
+        <span class="step-name">${escapeHtml(label)}</span>
+      </li>`;
+    }).join("");
+    return;
+  }
+  const currentIndex = STEP_ORDER.indexOf(job.step);
   $("steps").innerHTML = STEP_ORDER.map((step, index) => {
     let cls = "";
     let mark = String(index + 1);
@@ -1438,10 +1701,73 @@ function renderLogs(job) {
 }
 
 function renderResults(job) {
+  const fl = job.firstLogin;
+  const showFirstLogin = Boolean(fl && fl.enabled && (fl.newTotpSecret || fl.status === "rotating" || fl.status === "rotated" || fl.status === "failed"));
   const cpr = job.cpr;
   const showCpr = Boolean(cpr && cpr.enabled);
   const showCb = Boolean(job.callbackUrl);
-  $("resultStack").hidden = !showCpr && !showCb;
+  $("resultStack").hidden = !showFirstLogin && !showCpr && !showCb;
+
+  const flBox = $("firstLoginBox");
+  flBox.hidden = !showFirstLogin;
+  if (showFirstLogin) {
+    const hasSecret = Boolean(fl.newTotpSecret);
+    const phase2FailedAfterRotate = hasSecret && fl.status === "rotated" && job.status === "failed";
+    const rotateFailedWithSecret = hasSecret && fl.status === "failed";
+    const isWarn = phase2FailedAfterRotate || rotateFailedWithSecret;
+    flBox.className = `callout first-login${isWarn ? " partial-warn" : fl.status === "rotated" ? " rotated" : ""}`;
+    const flDot = $("firstLoginDot");
+    flDot.className = `status-dot${fl.status === "rotated" && !isWarn ? " ok" : fl.status === "failed" && !hasSecret ? " bad" : ""}`;
+
+    let title = "新号首登 · 正在换绑 2FA";
+    let summary = "正在使用已选中的代理执行登录、改 2FA、断连应用与退出全部设备…";
+    if (phase2FailedAfterRotate) {
+      title = "新 2FA 已换绑生效（请务必保存下方新账密）";
+      summary = "阶段 1 改 2FA 与退出所有设备已完成，但阶段 2 上号/推送 CPR 失败。下方已保留最新完整账密！";
+    } else if (rotateFailedWithSecret) {
+      title = "已抓取到新 2FA 密钥（换绑中途异常，请务必保存）";
+      summary = fl.error?.message || "请先保存下方新 2FA 密钥并核对账号状态。";
+    } else if (fl.status === "rotated") {
+      title = job.status === "succeeded" ? "新号首登已完成 · 新账密可导出" : "新 2FA 已换绑生效 · 正在走同代理上号";
+      summary = job.status === "succeeded"
+        ? "已通过同代理完成换 2FA、全设备登出、重新登录并推送 CPR，下方为最新完整账密："
+        : "阶段 1 已完成换 2FA 并退出所有设备，正在使用新 2FA + 同代理继续推送 CPR…";
+    } else if (fl.status === "failed") {
+      title = "新号首登换 2FA 未完成";
+      summary = fl.error?.message || "未触及旧 2FA 或换绑失败，可查看日志排查。";
+    } else if (hasSecret) {
+      title = "已提取新 2FA 密钥 · 正在绑定并退出旧设备";
+      summary = "新密钥已安全落盘检查点，正在完成绑定和登出所有设备…";
+    }
+    $("firstLoginTitle").textContent = title;
+    $("firstLoginSummary").textContent = summary;
+
+    const exportLine = fl.exportLine || fl.exportLine4 || fl.exportLine3 || "";
+    $("firstLoginExportLine").hidden = !exportLine;
+    $("firstLoginExportLine").textContent = exportLine;
+    $("copyNewSecretBtn").hidden = !hasSecret;
+    $("copyExportLineBtn").hidden = !exportLine;
+
+    const pills = [];
+    if (fl.oldTotpSkipped) pills.push(["旧 2FA", "未开启（跳过）"]);
+    else if (fl.oldTotpDisabled) pills.push(["旧 2FA", "已关闭"]);
+    if (fl.newTotpEnabled) pills.push(["新 2FA", "已绑定生效"]);
+    else if (hasSecret) pills.push(["新 2FA", "已提取密钥"]);
+    if (fl.linkedAppsDisconnected) pills.push(["应用断连", `${fl.linkedAppsDisconnectedCount || 0} 个`]);
+    if (fl.loggedOutAll) pills.push(["退出所有设备", "已确认"]);
+    $("firstLoginMeta").innerHTML = pills
+      .map(([k, v]) => `<span class="kv-pill">${escapeHtml(k)}: <strong>${escapeHtml(v)}</strong></span>`)
+      .join("");
+
+    const rCodes = Array.isArray(fl.recoveryCodes) ? fl.recoveryCodes : [];
+    if (rCodes.length > 0) {
+      $("recoveryCodesDetails").hidden = false;
+      $("recoveryCodesSummary").textContent = `查看恢复码（${rCodes.length} 个）`;
+      $("recoveryCodesPre").textContent = rCodes.join("\n");
+    } else {
+      $("recoveryCodesDetails").hidden = true;
+    }
+  }
 
   const cprBox = $("cprBox");
   cprBox.hidden = !showCpr;
@@ -1528,17 +1854,22 @@ function renderManualInput(job) {
   }
   box.hidden = false;
   const isPhone = pending.kind === "phone_number";
+  const isWorkspace = pending.kind === "workspace";
   $("manualTitle").textContent =
     pending.title
-    || (isPhone
-      ? "请输入要绑定的手机号"
-      : pending.kind === "sms_otp"
-        ? "请输入手机短信验证码"
-        : pending.kind === "email_otp"
-          ? "请输入邮箱验证码"
-          : "请输入 2FA 验证码");
+    || (isWorkspace
+      ? "请选择要导入 CPR 的工作区"
+      : isPhone
+        ? "请输入要绑定的手机号"
+        : pending.kind === "sms_otp"
+          ? "请输入手机短信验证码"
+          : pending.kind === "email_otp"
+            ? "请输入邮箱验证码"
+            : "请输入 2FA 验证码");
   $("manualPrompt").textContent = pending.prompt || "";
   $("manualChannelRow").hidden = !isPhone;
+  $("manualWorkspaceList").hidden = !isWorkspace;
+  $("manualInputRow").hidden = isWorkspace;
   const errEl = $("manualError");
   if (pending.error) {
     errEl.hidden = false;
@@ -1552,6 +1883,18 @@ function renderManualInput(job) {
   const key = `${job.id}:${pending.requestedAt}`;
   if (lastPendingKey !== key) {
     lastPendingKey = key;
+    if (isWorkspace) {
+      const options = Array.isArray(pending.options) ? pending.options : [];
+      $("manualWorkspaceList").innerHTML = options
+        .map(
+          (opt) => `<button type="button" class="ws-choice-btn" data-ws-index="${escapeHtml(opt.index)}" data-ws-label="${escapeHtml(opt.label)}">
+            <span>${escapeHtml(opt.label)}</span>
+            <span class="ws-choice-arrow" aria-hidden="true">选择 →</span>
+          </button>`,
+        )
+        .join("");
+      return;
+    }
     const input = $("manualCodeInput");
     input.value = "";
     input.disabled = false;
@@ -1584,13 +1927,15 @@ function renderJob(job) {
   if (job.status === "waiting_input") {
     const kind = job.pendingInput?.kind;
     badge.textContent =
-      kind === "phone_number"
-        ? "等待填手机号"
-        : kind === "sms_otp"
-          ? "等待输入短信码"
-          : kind === "email_otp"
-            ? "等待输入邮箱码"
-            : "等待输入 2FA";
+      kind === "workspace"
+        ? "等待选择工作区"
+        : kind === "phone_number"
+          ? "等待填手机号"
+          : kind === "sms_otp"
+            ? "等待输入短信码"
+            : kind === "email_otp"
+              ? "等待输入邮箱码"
+              : "等待输入 2FA";
   } else if (job.status === "succeeded" && job.cpr?.status === "imported") {
     badge.textContent = "已导入 CPR";
   } else {
@@ -1639,6 +1984,8 @@ function renderJob(job) {
   const summary = {
     id: job.id,
     status: job.status,
+    step: job.step,
+    pendingInputKind: job.pendingInput?.kind || null,
     email: job.email,
     createdAt: job.createdAt,
   };
@@ -1648,6 +1995,7 @@ function renderJob(job) {
     recentJobs.unshift(summary);
   }
   renderHistory();
+  updateQueueBar();
 }
 
 function startElapsedTicker() {
@@ -1669,6 +2017,11 @@ function schedulePoll(jobId, delay = 1000) {
     try {
       const data = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
       activeServerJobId = data.activeJobId || null;
+      activeServerJobIds = Array.isArray(data.activeJobIds) ? data.activeJobIds : (activeServerJobId ? [activeServerJobId] : []);
+      serverActiveCount = Number(data.activeCount ?? activeServerJobIds.length);
+      if (Number.isInteger(Number(data.maxConcurrency)) && Number(data.maxConcurrency) >= 1) {
+        serverMaxConcurrency = Number(data.maxConcurrency);
+      }
       serverQueuedCount = Number(data.queuedCount || 0);
       updateQueueBar();
       updateSubmitButton();
@@ -1709,6 +2062,7 @@ function buildCommonPayload() {
     platform: $("platform").value,
     brand: $("brand").value,
     importToCpr: $("importToCpr").checked,
+    firstLogin: $("firstLogin").checked,
     useRelay: relayEnabledGlobal && !$("skipRelayCheck").checked,
   };
   if (proxyInputMode === "cpr" && cprConfigured) {
@@ -1758,6 +2112,13 @@ $("jobForm").addEventListener("submit", async (event) => {
 
   // 批量排队模式（≥ 2 个账号）
   if (batchAccounts.length >= 2) {
+    if (common.firstLogin) {
+      const missingPwd = batchAccounts.find((a) => !a.password);
+      if (missingPwd) {
+        setFormError(`勾选「新号首登」时所有账号均需包含密码（${missingPwd.email} 缺少密码）`);
+        return;
+      }
+    }
     if (common.proxyMode === "auto" && cprProxyState.unusedCount > 0 && batchAccounts.length > cprProxyState.unusedCount) {
       showToast(`提示：当前有 ${cprProxyState.unusedCount} 条空闲 CPR 代理，超出数量的账号在排到时会提示代理已用完`, "ok");
     }
@@ -1775,14 +2136,16 @@ $("jobForm").addEventListener("submit", async (event) => {
       $("password").value = "";
       $("totpSecret").value = "";
       $("twoFactorCode").value = "";
+      $("mailField").value = "";
       $("emailOtp").value = "";
       updateModeBanner();
       await loadJobList(false);
       await loadHealth();
-      if (!activeServerJobId || (data.jobs && data.jobs[0] && !currentJobId) || FINISHED.has(lastJob?.status)) {
-        await selectJob(activeServerJobId || data.jobId);
+      if (!currentJobId || FINISHED.has(lastJob?.status)) {
+        await selectJob(data.jobId || activeServerJobId);
       }
-      showToast(`已将 ${count} 个账号加入串行队列`, "ok");
+      const runNow = Math.min(count, serverMaxConcurrency);
+      showToast(`已提交 ${count} 个账号（最大 ${serverMaxConcurrency} 并发，立即并行 ${runNow} 个）`, "ok");
     } catch (error) {
       setFormError(error.message);
     } finally {
@@ -1797,6 +2160,11 @@ $("jobForm").addEventListener("submit", async (event) => {
     setFormError("邮箱为必填项");
     return;
   }
+  if (common.firstLogin && !$("password").value) {
+    setFormError("勾选「新号首登」时必须填写账号密码");
+    $("password").focus();
+    return;
+  }
   const singlePayload = {
     ...common,
     email,
@@ -1804,6 +2172,7 @@ $("jobForm").addEventListener("submit", async (event) => {
   };
   if ($("totpSecret").value.trim()) singlePayload.totpSecret = $("totpSecret").value.trim();
   if ($("twoFactorCode").value.trim()) singlePayload.twoFactorCode = $("twoFactorCode").value.trim();
+  if ($("mailField").value.trim()) singlePayload.mailField = $("mailField").value.trim();
 
   setBusy(true);
   try {
@@ -1818,6 +2187,7 @@ $("jobForm").addEventListener("submit", async (event) => {
     $("password").value = "";
     $("totpSecret").value = "";
     $("twoFactorCode").value = "";
+    $("mailField").value = "";
     $("emailOtp").value = "";
     updateModeBanner();
     await loadJobList(false);
@@ -1836,6 +2206,29 @@ $("jobForm").addEventListener("submit", async (event) => {
     setFormError(error.message);
   } finally {
     setBusy(false);
+  }
+});
+
+/* 提交人工选择的工作区 */
+$("manualWorkspaceList").addEventListener("click", async (event) => {
+  const btn = event.target.closest(".ws-choice-btn");
+  if (!btn || !currentJobId) return;
+  const index = Number(btn.dataset.wsIndex);
+  const label = btn.dataset.wsLabel || "";
+  const allBtns = $("manualWorkspaceList").querySelectorAll(".ws-choice-btn");
+  for (const b of allBtns) b.disabled = true;
+  $("manualError").hidden = true;
+  try {
+    await api(`/api/jobs/${encodeURIComponent(currentJobId)}/input`, {
+      method: "POST",
+      body: JSON.stringify({ index: Number.isInteger(index) ? index : null, label }),
+    });
+    showToast(`已选择工作区：${label}`, "ok");
+    schedulePoll(currentJobId, 300);
+  } catch (error) {
+    for (const b of allBtns) b.disabled = false;
+    $("manualError").hidden = false;
+    $("manualError").textContent = error.message || "提交选择失败";
   }
 });
 
@@ -1953,6 +2346,79 @@ $("jobIdBtn").addEventListener("click", () => {
   if (currentJobId) copyText(currentJobId, "已复制任务 ID");
 });
 
+$("copyNewSecretBtn").addEventListener("click", () => {
+  if (lastJob?.firstLogin?.newTotpSecret) {
+    copyText(lastJob.firstLogin.newTotpSecret, "已复制新 2FA 密钥");
+  }
+});
+
+$("copyExportLineBtn").addEventListener("click", () => {
+  const line =
+    lastJob?.firstLogin?.exportLine
+    || lastJob?.firstLogin?.exportLine4
+    || lastJob?.firstLogin?.exportLine3
+    || "";
+  if (line) copyText(line, "已复制完整新账密");
+});
+
+$("copyRecoveryBtn").addEventListener("click", () => {
+  const codes = lastJob?.firstLogin?.recoveryCodes || [];
+  if (codes.length) copyText(codes.join("\n"), `已复制 ${codes.length} 个恢复码`);
+});
+
+/* 批量导出新号完整账密弹窗 */
+function buildExportQuery(extra = {}) {
+  const params = new URLSearchParams({
+    includeFourth: $("expIncludeFourth").checked ? "1" : "0",
+    dedup: $("expDedup").checked ? "1" : "0",
+    includePartial: $("expIncludePartial").checked ? "1" : "0",
+    ...extra,
+  });
+  return params.toString();
+}
+
+async function refreshExportPreview() {
+  try {
+    const data = await api(`/api/first-login/export?${buildExportQuery({ format: "preview" })}`);
+    $("exportPreviewCount").textContent = `${data.count || 0} 条`;
+    $("exportPreviewText").value = data.text || "";
+    $("copyAllExportBtn").disabled = !data.count;
+    $("downloadExportTxtBtn").disabled = !data.count;
+    $("downloadExportJsonBtn").disabled = !data.count;
+  } catch (error) {
+    showToast(error.message || "读取导出预览失败", "err");
+  }
+}
+
+function closeExportModal() {
+  $("exportModal").hidden = true;
+}
+
+$("openExportBtn").addEventListener("click", async () => {
+  $("exportModal").hidden = false;
+  await refreshExportPreview();
+});
+$("closeExportModalBtn").addEventListener("click", closeExportModal);
+$("exportModalBackdrop").addEventListener("click", closeExportModal);
+
+for (const id of ["expIncludeFourth", "expDedup", "expIncludePartial"]) {
+  $(id).addEventListener("change", refreshExportPreview);
+}
+
+$("copyAllExportBtn").addEventListener("click", () => {
+  const text = $("exportPreviewText").value.trim();
+  if (!text) return;
+  copyText(text, "已复制全部新号完整账密");
+});
+
+$("downloadExportTxtBtn").addEventListener("click", () => {
+  window.location.href = `/api/first-login/export?${buildExportQuery({ format: "txt", download: "1" })}`;
+});
+
+$("downloadExportJsonBtn").addEventListener("click", () => {
+  window.location.href = `/api/first-login/export?${buildExportQuery({ format: "json", download: "1" })}`;
+});
+
 $("copyAccountIdBtn").addEventListener("click", () => {
   if (lastJob?.cpr?.accountId) copyText(lastJob.cpr.accountId, "已复制 CPR Account ID");
 });
@@ -1991,6 +2457,7 @@ document.addEventListener("keydown", (event) => {
     if (!$("lightbox").hidden) closeLightbox();
     if (!$("settingsModal").hidden) closeSettingsModal();
     if (!$("credModal").hidden) closeCredModal();
+    if (!$("exportModal").hidden) closeExportModal();
   }
 });
 
@@ -2001,7 +2468,7 @@ $("jobShot").addEventListener("error", () => {
 async function bootstrap() {
   initTheme();
   updateProxyBadge();
-  updateModeBanner();
+  updateFirstLoginUi();
   try {
     const auth = await api("/api/auth/status");
     if (!auth.initialized) {

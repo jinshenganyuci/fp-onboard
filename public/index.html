@@ -108,7 +108,7 @@
             <div class="brand-copy">
               <div class="brand-title-row">
                 <h1>fp-onboard</h1>
-                <span class="ver-pill">v0.4.0</span>
+                <span class="ver-pill">v0.5.0</span>
               </div>
               <p class="brand-sub">Fingerprint Chromium × Codex OAuth</p>
             </div>
@@ -126,6 +126,15 @@
                 <path d="M7 7h10v10" />
               </svg>
             </a>
+            <button type="button" class="nav-btn accent-nav" id="openExportBtn" title="导出已改完 2FA 的新号完整账密" hidden>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" x2="12" y1="15" y2="3" />
+              </svg>
+              <span>导出新号</span>
+              <span class="nav-badge" id="exportCountBadge">0</span>
+            </button>
             <button type="button" class="nav-btn" id="openSettingsBtn" title="配置 CPR 地址、默认代理与访问密码">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
@@ -162,9 +171,9 @@
           <div class="card-head">
             <div>
               <h2>新建上号</h2>
-              <p class="card-desc">支持单号或粘贴多行批量排队 · 串行执行 · 跑完销毁 Profile</p>
+              <p class="card-desc" id="formCardDesc">支持单号或粘贴多行批量并发 · 独立指纹 · 跑完销毁 Profile</p>
             </div>
-            <span class="mini-pill" id="queueMiniPill">串行队列</span>
+            <span class="mini-pill" id="queueMiniPill">5 并发</span>
           </div>
 
           <form id="jobForm" autocomplete="off" novalidate>
@@ -176,7 +185,7 @@
               <textarea
                 id="quickImport"
                 rows="3"
-                placeholder="支持任意常见格式，每行一个（自动识别备注与后置接码链接）：&#10;邮箱----密码----2FA  或  备注----邮箱----密码----2FA----http://..."
+                placeholder="支持单行或批量每行一条（自动识别备注、2FA、邮箱 IMAP 密码或 HTTP 接码链接）：&#10;邮箱----密码----旧2FA----邮箱密码/接码URL  或  备注----邮箱----密码----2FA"
                 autocomplete="off"
                 spellcheck="false"
                 class="mono-input"
@@ -219,6 +228,10 @@
                   <input id="twoFactorCode" name="twoFactorCode" type="text" inputmode="numeric" placeholder="也可运行时再填" autocomplete="off" class="mono-input" />
                 </label>
               </div>
+              <label class="field" id="mailFieldRow" hidden>
+                <span class="field-label">邮箱取码地址 / IMAP 密码 <small>可选，自动收邮箱验证码；留空则按需手填</small></span>
+                <input id="mailField" name="mailField" type="text" placeholder="https://... 或 imaps://... 或直接填邮箱密码（支持 GMX/Firstmail 等）" autocomplete="off" spellcheck="false" class="mono-input" />
+              </label>
               <div class="mode-banner" id="modeBanner">
                 <span class="mode-dot" aria-hidden="true"></span>
                 <span id="modeBannerText">无密码邮箱验证码登录 · 到邮箱码 / 2FA 时暂停由你手动填</span>
@@ -290,6 +303,20 @@
                   <span id="relayStripText">前置代理已启用</span>
                 </div>
                 <button type="button" class="inline-link-btn" id="inlineConfigRelayBtn">设置前置</button>
+              </div>
+
+              <div class="toggle-card first-login-card" id="firstLoginToggleRow">
+                <div class="toggle-copy">
+                  <div class="toggle-title-row">
+                    <strong>新号首登</strong>
+                    <span class="feature-pill">换2FA → 踢设备 → 同代理上号</span>
+                  </div>
+                  <small id="firstLoginHint">勾选后先用所选代理登录改 2FA 并退出所有设备，再用新 2FA 走同代理推送 CPR 并导出完整新账密</small>
+                </div>
+                <label class="switch">
+                  <input id="firstLogin" type="checkbox" />
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
               </div>
 
               <div class="toggle-card" id="cprToggleRow">
@@ -403,17 +430,20 @@
         <!-- 右侧：队列栏 + 历史条 + 实时任务现场 -->
         <section class="stage-column" aria-label="任务运行现场">
           <div class="queue-bar" id="queueBar" hidden>
-            <div class="queue-bar-left">
-              <span class="queue-dot" aria-hidden="true"></span>
-              <span id="queueBarText">排队中…</span>
+            <div class="queue-bar-top">
+              <div class="queue-bar-left">
+                <span class="queue-dot" aria-hidden="true"></span>
+                <span id="queueBarText">并发执行中…</span>
+              </div>
+              <div class="queue-bar-right">
+                <label class="queue-follow">
+                  <input id="autoFollowCheck" type="checkbox" checked />
+                  <span>自动跟随</span>
+                </label>
+                <button type="button" class="subtle-btn danger-ghost" id="clearQueueBtn" hidden>清空排队</button>
+              </div>
             </div>
-            <div class="queue-bar-right">
-              <label class="queue-follow">
-                <input id="autoFollowCheck" type="checkbox" checked />
-                <span>自动跟随</span>
-              </label>
-              <button type="button" class="subtle-btn danger-ghost" id="clearQueueBtn">清空排队</button>
-            </div>
+            <div class="active-jobs-strip" id="activeJobsStrip" hidden></div>
           </div>
 
           <div class="history-bar" id="historyBar">
@@ -425,6 +455,7 @@
               <span class="history-empty">暂无任务记录</span>
             </div>
             <div class="history-actions">
+              <button type="button" class="subtle-btn" id="toggleHistoryExpandBtn" title="展开或收起全部历史记录" hidden>展开全部</button>
               <button type="button" class="subtle-btn danger-ghost" id="clearHistoryBtn" title="清除全部已完成的历史记录" hidden>
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M3 6h18" />
@@ -503,7 +534,8 @@
                     <button type="button" class="mini-tab" data-channel="whatsapp">WhatsApp</button>
                   </div>
                 </div>
-                <div class="manual-input-row">
+                <div class="manual-workspace-list" id="manualWorkspaceList" hidden></div>
+                <div class="manual-input-row" id="manualInputRow">
                   <input
                     id="manualCodeInput"
                     type="text"
@@ -525,6 +557,29 @@
               </div>
 
               <div class="result-stack" id="resultStack" hidden>
+                <div class="callout first-login" id="firstLoginBox" hidden>
+                  <div class="callout-top">
+                    <div class="callout-head">
+                      <span class="status-dot" id="firstLoginDot" aria-hidden="true"></span>
+                      <strong id="firstLoginTitle">新号首登 · 2FA 已换绑</strong>
+                    </div>
+                    <div class="callout-actions">
+                      <button type="button" class="subtle-btn" id="copyNewSecretBtn" hidden>复制新 2FA</button>
+                      <button type="button" class="subtle-btn accent" id="copyExportLineBtn" hidden>复制完整账密</button>
+                    </div>
+                  </div>
+                  <p class="callout-summary" id="firstLoginSummary"></p>
+                  <div class="export-line-box" id="firstLoginExportLine" hidden></div>
+                  <div class="kv-pills" id="firstLoginMeta"></div>
+                  <details class="oauth-details" id="recoveryCodesDetails" hidden>
+                    <summary id="recoveryCodesSummary">查看恢复码</summary>
+                    <div class="oauth-pre-wrap">
+                      <button type="button" class="subtle-btn copy-json-btn" id="copyRecoveryBtn">复制恢复码</button>
+                      <pre id="recoveryCodesPre"></pre>
+                    </div>
+                  </details>
+                </div>
+
                 <div class="callout cpr" id="cprBox" hidden>
                   <div class="callout-top">
                     <div class="callout-head">
@@ -596,7 +651,7 @@
       </main>
 
       <footer class="footer">
-        <span>fp-onboard v0.4.0 · Fingerprint Chromium Worker</span>
+        <span>fp-onboard v0.5.0 · Fingerprint Chromium Worker</span>
         <span id="callbackHint" class="mono-text">http://localhost:1455/auth/callback</span>
       </footer>
     </div>
@@ -736,7 +791,11 @@
                     <input id="setDefaultLocale" type="text" placeholder="en-US" class="mono-input" />
                   </label>
                 </div>
-                <div class="three-col-even">
+                <div class="two-col-even">
+                  <label class="field">
+                    <span class="field-label">最大并发数 <small>1-20，默认 5</small></span>
+                    <input id="setMaxConcurrency" type="number" min="1" max="20" value="5" class="mono-input" />
+                  </label>
                   <label class="field">
                     <span class="field-label">Profile 策略</span>
                     <select id="setProfileRetention">
@@ -744,6 +803,8 @@
                       <option value="keep">keep（调试保留）</option>
                     </select>
                   </label>
+                </div>
+                <div class="two-col-even">
                   <label class="field">
                     <span class="field-label">任务超时（秒）</span>
                     <input id="setJobTimeoutSec" type="number" min="60" max="1800" class="mono-input" />
@@ -753,6 +814,36 @@
                     <input id="setManualTimeoutSec" type="number" min="60" max="1200" class="mono-input" />
                   </label>
                 </div>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="settings-section">
+              <div class="settings-section-head">
+                <h3>新号首登与自动取码</h3>
+              </div>
+              <div class="field-group">
+                <div class="toggle-card">
+                  <div class="toggle-copy">
+                    <strong>慢代理省流模式（换 2FA 阶段）</strong>
+                    <small>拦截遥测与非必要图片/字体/媒体加快加载，自动放行 Cloudflare 与 2FA 二维码</small>
+                  </div>
+                  <label class="switch">
+                    <input id="setSlowProxyMode" type="checkbox" />
+                    <span class="switch-track" aria-hidden="true"></span>
+                  </label>
+                </div>
+                <label class="field">
+                  <span class="field-label">自定义 IMAP 域名映射 <small>可选，每行一条 域名=imaps://host:993（已内置 GMX/Firstmail/Rambler/Gmail/Outlook 等）</small></span>
+                  <textarea
+                    id="setImapDomainMap"
+                    rows="3"
+                    placeholder="example.com=imaps://imap.example.com:993"
+                    class="mono-input"
+                    spellcheck="false"
+                  ></textarea>
+                </label>
               </div>
             </div>
 
@@ -824,6 +915,52 @@
               <button type="submit" class="primary-btn compact" id="credImportSubmitBtn">保存并自动配对</button>
             </div>
           </form>
+        </div>
+      </div>
+    </div>
+
+    <!-- 导出已改完 2FA 的新号完整账密弹窗 -->
+    <div class="modal" id="exportModal" hidden role="dialog" aria-modal="true" aria-label="导出新号完整账密">
+      <div class="modal-backdrop" id="exportModalBackdrop"></div>
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <div>
+            <h2>导出已改 2FA 新号完整信息</h2>
+            <p id="exportModalSubtitle">自动汇总所有通过「新号首登」完成 2FA 换绑的账号最新账密</p>
+          </div>
+          <button type="button" class="icon-btn sm" id="closeExportModalBtn" aria-label="关闭导出">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
+            </svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="export-options">
+            <label class="inline-check">
+              <input id="expIncludeFourth" type="checkbox" checked />
+              <span>保留第 4 段（邮箱 IMAP 密码 / 接码地址）</span>
+            </label>
+            <label class="inline-check">
+              <input id="expDedup" type="checkbox" checked />
+              <span>按邮箱去重（保留最新）</span>
+            </label>
+            <label class="inline-check">
+              <input id="expIncludePartial" type="checkbox" checked />
+              <span>包含仅完成改 2FA（后续 CPR 未成功）的记录</span>
+            </label>
+          </div>
+          <label class="field">
+            <div class="field-label-row">
+              <span class="field-label">完整账密预览 <small id="exportPreviewCount">0 条</small></span>
+            </div>
+            <textarea id="exportPreviewText" rows="8" readonly spellcheck="false" class="mono-input export-textarea" placeholder="暂无可导出的已改 2FA 账号"></textarea>
+          </label>
+          <div class="export-footer-actions">
+            <button type="button" class="outline-btn" id="downloadExportJsonBtn">下载 JSON（含恢复码）</button>
+            <button type="button" class="outline-btn" id="downloadExportTxtBtn">下载 .txt</button>
+            <button type="button" class="primary-btn compact" id="copyAllExportBtn">一键复制全部</button>
+          </div>
         </div>
       </div>
     </div>
